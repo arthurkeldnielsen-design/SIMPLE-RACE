@@ -1,197 +1,232 @@
+/* Simple 2D top-down racer
+ - Orthographic (no perspective)
+ - Car is a rotating rectangle with simple forward/back acceleration and steering
+ - Track is a closed polyline with road polygon and kerbs
+ - Camera follows the car
+ Controls: ArrowUp/ArrowDown accelerate/brake, ArrowLeft/ArrowRight steer, R to reset
+*/
+
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 let W = 0, H = 0;
 function resize(){ W = canvas.width = window.innerWidth; H = canvas.height = window.innerHeight; }
 window.addEventListener('resize', resize); resize();
 
-// --- Track generation ---
-function generateTrack(numPoints=800, spacing=8){
+// --- Track generation (closed loop) ---
+function generateTrackPoints(length = 1400, spacing = 10) {
   const pts = [];
   let y = 0;
-  for(let i=0;i<numPoints;i++){
-    // combine sines for a realistic meandering centerline
-    const t = i/numPoints;
-    const x = Math.sin(t*8)*220 + Math.sin(t*2.1)*120 + Math.sin(t*13.3)*45;
-    pts.push({x, y});
+  for (let i = 0; i < length; i++) {
+    const t = i / length;
+    // meandering centerline using simple sines
+    const x = Math.sin(t * 6.5) * 300 + Math.sin(t * 2.1) * 120 + Math.sin(t * 13.3) * 50;
+    pts.push({ x, y });
     y += spacing;
   }
+  // close the loop by appending first few points shifted by total length
+  // We'll treat the track as repetitive rather than geometric closure
   return pts;
 }
 
-const track = generateTrack();
-const TRACK_WIDTH = 360; // world units
+const track = generateTrackPoints();
+const ROAD_HALF = 180; // half width of the road in world units
 
-// helper: get interpolated center x at a fractional index (handles wrapping)
-function sampleTrackAt(worldY){
-  // worldY: distance along track axis (0..infinite), wrap by track length
-  const totalLen = track[track.length-1].y;
-  let y = worldY % totalLen;
-  if(y<0) y += totalLen;
-  // find segment
-  let i = 0;
-  while(i<track.length-1 && track[i+1].y < y) i++;
-  const a = track[i];
-  const b = track[(i+1)%track.length];
-  const t = (y - a.y) / (b.y - a.y || 1);
-  const x = a.x*(1-t) + b.x*t;
-  return {x, idx:i, t};
+// compute normals and left/right points for the road polygon
+function buildRoadMesh(pts) {
+  const left = [];
+  const right = [];
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    left.push({ x: a.x + nx * ROAD_HALF, y: a.y + ny * ROAD_HALF });
+    right.push({ x: a.x - nx * ROAD_HALF, y: a.y - ny * ROAD_HALF });
+  }
+  return { left, right };
 }
 
-// --- Car & camera ---
+let mesh = buildRoadMesh(track);
+
+// helper: find nearest centerline sample to a point (linear search, good enough for demo)
+function nearestCenterlineSample(px, py) {
+  let best = { i: 0, d2: Infinity };
+  for (let i = 0; i < track.length; i++) {
+    const dx = px - track[i].x;
+    const dy = py - track[i].y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < best.d2) best = { i, d2 };
+  }
+  return best;
+}
+
+// --- Car ---
 const car = {
-  // lateral position relative to track center at fixed forward offset
-  offsetX: 0,
+  x: 0,
+  y: 60,
+  angle: -Math.PI / 2, // facing up the screen (negative y)
   speed: 0,
-  maxSpeed: 8,
-  acc: 0.12,
+  maxSpeed: 6,
+  accel: 0.12,
   brake: 0.25,
-  steerSpeed: 2.8,
-  width: 34,
-  height: 54
+  friction: 0.985,
+  turnRate: 0.035, // radians per frame at full normalized steer
+  width: 30,
+  height: 50
 };
-let cameraY = 20; // distance along track
-const cameraForward = 80; // how far ahead we sample centerline for car position
 
 const keys = {};
-window.addEventListener('keydown', e=>{ keys[e.key.toLowerCase()] = true; if(e.key.toLowerCase()==='r') reset(); });
-window.addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; });
+window.addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; if (e.key.toLowerCase() === 'r') reset(); });
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
 
-function reset(){ car.offsetX = 0; car.speed = 0; cameraY = 20; }
+function reset() {
+  // place car near the start of the track
+  car.x = track[8].x;
+  car.y = track[8].y + 40;
+  car.angle = Math.atan2(track[9].y - track[8].y, track[9].x - track[8].x);
+  car.speed = 0;
+}
 reset();
 
-// --- Utilities ---
-function perp(ax,ay,bx,by){ // perpendicular vector (normalized) of AB
-  const dx = bx-ax, dy = by-ay;
-  const len = Math.hypot(dx,dy)||1;
-  return {x: -dy/len, y: dx/len};
+// --- World to screen (camera follows car) ---
+function worldToScreen(wx, wy, cam) {
+  return { x: W / 2 + (wx - cam.x), y: H / 2 + (wy - cam.y) };
 }
 
-function drawQuad(p1,p2,p3,p4, fillStyle){ ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.lineTo(p2.x,p2.y); ctx.lineTo(p3.x,p3.y); ctx.lineTo(p4.x,p4.y); ctx.closePath(); ctx.fillStyle = fillStyle; ctx.fill(); }
-
-// --- Main update/draw loop ---
-function update(){
+// --- Update physics ---
+function update() {
   // controls
-  if(keys['arrowup']||keys['w']){ car.speed += car.acc; }
-  else { car.speed -= 0.06; }
-  if(keys['arrowdown']||keys['s']){ car.speed -= car.brake; }
-  if(keys['arrowleft']||keys['a']){ car.offsetX -= car.steerSpeed * (1 - Math.min(car.speed/car.maxSpeed, 0.9)); }
-  if(keys['arrowright']||keys['d']){ car.offsetX += car.steerSpeed * (1 - Math.min(car.speed/car.maxSpeed, 0.9)); }
+  if (keys['arrowup'] || keys['w']) car.speed += car.accel;
+  else car.speed *= car.friction;
+  if (keys['arrowdown'] || keys['s']) car.speed -= car.brake;
+
   // clamp speed
-  car.speed = Math.max( -2, Math.min(car.maxSpeed, car.speed));
+  car.speed = Math.max(-2, Math.min(car.maxSpeed, car.speed));
 
-  // move camera forward according to speed
-  cameraY += car.speed;
+  // steering influences angle proportionally to current speed
+  const steer = (keys['arrowleft'] || keys['a'] ? -1 : 0) + (keys['arrowright'] || keys['d'] ? 1 : 0);
+  // when reversing, invert steering
+  const steerSign = car.speed >= 0 ? 1 : -1;
+  car.angle += steer * steerSign * car.turnRate * Math.min(1, Math.abs(car.speed) / car.maxSpeed);
 
-  // collision detection with track edges (slow when off-road)
-  const sample = sampleTrackAt(cameraY + cameraForward);
-  const centerX = sample.x;
-  const trackHalf = TRACK_WIDTH/2;
-  const worldCarX = centerX + car.offsetX;
-  const lateral = Math.abs(worldCarX - centerX);
-  if(lateral > trackHalf - car.width*0.6){
-    // on kerb/off-road
-    car.speed *= 0.91; // heavy drag
+  // integrate position
+  car.x += Math.cos(car.angle) * car.speed;
+  car.y += Math.sin(car.angle) * car.speed;
+
+  // simple off-road (if too far from centerline, apply heavy drag)
+  const nearest = nearestCenterlineSample(car.x, car.y);
+  const center = track[nearest.i];
+  // approximate lateral offset by distance to center sample
+  const dx = car.x - center.x;
+  const dy = car.y - center.y;
+  const lateral = Math.hypot(dx, dy);
+  if (lateral > ROAD_HALF - 12) {
+    // on kerb or off-road
+    car.speed *= 0.92; // heavy drag
   }
-
-  // clamp car.offsetX to not go extremely off
-  car.offsetX = Math.max(-1000, Math.min(1000, car.offsetX));
 }
 
-function worldToScreen(worldX, worldY, baseCameraY){
-  // world coordinates: x in world units relative to centerline, y along track
-  const dy = worldY - baseCameraY;
-  // perspective factor: far points are higher on screen and smaller
-  const perspective = 800 / (dy + 300); // tune
-  const screenX = W/2 + (worldX) * perspective;
-  const screenY = H - dy * perspective * 0.9;
-  return {x: screenX, y: screenY, scale: perspective};
-}
+// --- Draw ---
+function draw() {
+  // camera
+  const cam = { x: car.x, y: car.y };
 
-function draw(){
-  // background
-  ctx.fillStyle = '#4caf50'; // grass
-  ctx.fillRect(0,0,W,H);
+  // background grass
+  ctx.fillStyle = '#4caf50';
+  ctx.fillRect(0, 0, W, H);
 
-  // draw track segments from far to near
-  const cameraBase = cameraY;
-  const drawAhead = 900; // world units ahead to draw
-  // we'll sample many points between camera and camera+drawAhead
-  const step = 6; // world step
-  const points = [];
-  for(let sy = cameraBase + 5; sy < cameraBase + drawAhead; sy += step){
-    const s = sampleTrackAt(sy);
-    const worldCenterX = s.x;
-    const screen = worldToScreen(worldCenterX - (sampleTrackAt(cameraBase).x), sy, cameraBase);
-    const edgeHalf = TRACK_WIDTH/2 * screen.scale;
-    // compute tangent for perpendicular
-    const next = sampleTrackAt(sy+2);
-    const dx = next.x - s.x;
-    const dy = 2;
-    const len = Math.hypot(dx,dy)||1;
-    const nx = -dy/len, ny = dx/len;
-    // left and right on screen
-    const lx = screen.x + nx * edgeHalf;
-    const ly = screen.y + ny * edgeHalf;
-    const rx = screen.x - nx * edgeHalf;
-    const ry = screen.y - ny * edgeHalf;
-    points.push({sx:screen.x, sy:screen.y, lx,ly, rx,ry, worldX: worldCenterX, worldY: sy});
+  // draw road polygon
+  ctx.save();
+  ctx.beginPath();
+  // left side from start to end
+  for (let i = 0; i < mesh.left.length; i++) {
+    const p = worldToScreen(mesh.left[i].x, mesh.left[i].y, cam);
+    if (i === 0) ctx.moveTo(p.x, p.y);
+    else ctx.lineTo(p.x, p.y);
   }
+  // right side back in reverse
+  for (let i = mesh.right.length - 1; i >= 0; i--) {
+    const p = worldToScreen(mesh.right[i].x, mesh.right[i].y, cam);
+    ctx.lineTo(p.x, p.y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = '#2e2e2e';
+  ctx.fill();
 
-  // draw road by quads
-  for(let i = points.length-1; i>0; i--){
-    const a = points[i];
-    const b = points[i-1];
-    // road
-    drawQuad({x:a.lx,y:a.ly},{x:b.lx,y:b.ly},{x:b.rx,y:b.ry},{x:a.rx,y:a.ry}, '#2e2e2e');
-    // kerbs: thin strip outside road
-    const kerbWidth = 8;
-    // left kerb polygon
-    const l1x = a.lx + (a.lx - a.sx) * (kerbWidth/ (TRACK_WIDTH/2 * a.sx * 0 + 1));
-    const l1y = a.ly + (a.ly - a.sy) * (kerbWidth/ (TRACK_WIDTH/2 * a.sx * 0 + 1));
-    const l2x = b.lx + (b.lx - b.sx) * (kerbWidth/ (TRACK_WIDTH/2 * b.sx * 0 + 1));
-    const l2y = b.ly + (b.ly - b.sy) * (kerbWidth/ (TRACK_WIDTH/2 * b.sx * 0 + 1));
-    // right kerb polygon
-    const r1x = a.rx + (a.rx - a.sx) * (kerbWidth/ (TRACK_WIDTH/2 * a.sx * 0 + 1));
-    const r1y = a.ry + (a.ry - a.sy) * (kerbWidth/ (TRACK_WIDTH/2 * a.sx * 0 + 1));
-    const r2x = b.rx + (b.rx - b.sx) * (kerbWidth/ (TRACK_WIDTH/2 * b.sx * 0 + 1));
-    const r2y = b.ry + (b.ry - b.sy) * (kerbWidth/ (TRACK_WIDTH/2 * b.sx * 0 + 1));
-    // we can compute simple kerb polygons by offsetting outward along normal
-    // left kerb
-    ctx.beginPath(); ctx.moveTo(a.lx,a.ly); ctx.lineTo(b.lx,b.ly); ctx.lineTo(l2x,l2y); ctx.lineTo(l1x,l1y); ctx.closePath();
-    // alternate red/white based on worldY to create classic kerb look
-    ctx.fillStyle = (Math.floor(a.worldY/20)%2===0)?'#e53935':'#ffffff'; ctx.fill();
-    // right kerb
-    ctx.beginPath(); ctx.moveTo(a.rx,a.ry); ctx.lineTo(b.rx,b.ry); ctx.lineTo(r2x,r2y); ctx.lineTo(r1x,r1y); ctx.closePath();
-    ctx.fillStyle = (Math.floor(a.worldY/20)%2===0)?'#ffffff':'#e53935'; ctx.fill();
-
-    // lane markings - center dashed
-    if(i%6===0){
-      ctx.beginPath(); ctx.moveTo((a.lx+a.rx)/2,(a.ly+a.ry)/2); ctx.lineTo((b.lx+b.rx)/2,(b.ly+b.ry)/2); ctx.strokeStyle = '#cfcfcf'; ctx.lineWidth = Math.max(1,2*(a.sy/(cameraBase+drawAhead))); ctx.setLineDash([8,14]); ctx.stroke(); ctx.setLineDash([]);
+  // kerbs: draw thin strips along the edges
+  const kerbWidth = 12;
+  for (let side of ['left', 'right']) {
+    for (let i = 0; i < track.length; i += 6) {
+      const idx = i;
+      const p = track[idx];
+      // compute normal like in buildRoadMesh
+      const b = track[(idx + 1) % track.length];
+      const dx = b.x - p.x; const dy = b.y - p.y; const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len; const ny = dx / len;
+      const baseX = side === 'left' ? p.x + nx * ROAD_HALF : p.x - nx * ROAD_HALF;
+      const baseY = side === 'left' ? p.y + ny * ROAD_HALF : p.y - ny * ROAD_HALF;
+      const outX = side === 'left' ? baseX + nx * kerbWidth : baseX - nx * kerbWidth;
+      const outY = side === 'left' ? baseY + ny * kerbWidth : baseY - ny * kerbWidth;
+      const s1 = worldToScreen(baseX, baseY, cam);
+      const s2 = worldToScreen(outX, outY, cam);
+      // alternate colors red/white
+      ctx.beginPath();
+      ctx.moveTo(s1.x - 1, s1.y - 1);
+      ctx.lineTo(s2.x - 1, s2.y - 1);
+      ctx.lineTo(s2.x + 1, s2.y + 1);
+      ctx.lineTo(s1.x + 1, s1.y + 1);
+      ctx.closePath();
+      ctx.fillStyle = (Math.floor(i / 6) % 2 === 0) ? '#e53935' : '#ffffff';
+      ctx.fill();
     }
   }
 
-  // draw player's car at fixed screen Y near bottom
-  const carScreenY = H - 130;
-  const carScreenX = W/2 + car.offsetX * 600 / 300; // rough projection
-  // draw shadow
-  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.beginPath(); ctx.ellipse(carScreenX, carScreenY + car.height*0.45, car.width*0.6, car.height*0.25, 0,0,Math.PI*2); ctx.fill();
-  // car body
-  ctx.save();
-  ctx.translate(carScreenX, carScreenY);
-  // tilt by steering
-  const tilt = (car.offsetX/60);
-  ctx.rotate(tilt);
-  ctx.fillStyle = '#1976d2';
-  roundRect(ctx, -car.width/2, -car.height/2, car.width, car.height, 6);
-  ctx.fillStyle = '#0d47a1';
-  ctx.fillRect(-car.width/2 + 6, -car.height/2 + 6, car.width-12, car.height-24);
+  // center dashed line
+  ctx.strokeStyle = '#cccccc';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([16, 16]);
+  ctx.beginPath();
+  for (let i = 0; i < track.length; i++) {
+    const p = worldToScreen(track[i].x, track[i].y, cam);
+    if (i === 0) ctx.moveTo(p.x, p.y);
+    else ctx.lineTo(p.x, p.y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  ctx.setLineDash([]);
+
   ctx.restore();
 
-  // speed text
-  document.getElementById('speed').textContent = 'Speed: ' + Math.round(car.speed*12) + ' km/h';
+  // draw car (centered on screen)
+  const screen = worldToScreen(car.x, car.y, cam);
+  ctx.save();
+  ctx.translate(screen.x, screen.y);
+  ctx.rotate(car.angle);
+
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.ellipse(6, car.height * 0.3, car.width * 0.6, car.height * 0.25, 0, 0, Math.PI * 2); ctx.fill();
+
+  // body
+  ctx.fillStyle = '#1976d2';
+  roundRect(ctx, -car.width / 2, -car.height / 2, car.width, car.height, 6);
+  // windows
+  ctx.fillStyle = '#90caf9'; ctx.fillRect(-car.width/2 + 6, -car.height/2 + 6, car.width-12, car.height*0.35);
+  // wheels
+  ctx.fillStyle = '#222'; ctx.fillRect(-car.width/2 - 6, -car.height/4, 6, car.height/2);
+  ctx.fillRect(car.width/2, -car.height/4, 6, car.height/2);
+
+  ctx.restore();
+
+  // HUD
+  const speedKmh = Math.round(car.speed * 40);
+  document.getElementById('speed').textContent = 'Speed: ' + speedKmh + ' km/h';
 }
 
-function roundRect(ctx, x, y, w, h, r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); ctx.fill(); }
+function roundRect(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); ctx.fill(); }
 
-function loop(){ update(); draw(); requestAnimationFrame(loop); }
+function loop() { update(); draw(); requestAnimationFrame(loop); }
 loop();
